@@ -1,81 +1,55 @@
-# Security model
+# Security Model
 
-Orchestra is a `trusted-worker` plugin: it can do anything your user can do. This document states
-what it actually does, so you can decide whether to approve it.
+Orchestra is an unofficial community `trusted-worker` plugin. A `trusted-worker` runs as a separate Node process with your OS user permissions outside Orca's sandbox. This document describes every file, host API, and network connection Orchestra uses so you can review it before approving.
 
-## Execution profile
+## Execution Profile & Capabilities
 
-The manifest declares `execution: "trusted-worker"` and asks for no additional host
-`capabilities`. Its worker (`worker/main.mjs`) is a separate Node process running with your user
-permissions, outside Orca's sandbox. The panel (`panel.html`) is an inline-only HTML document
-loaded by Orca; it cannot read files, spawn processes or open network connections.
+`orca-plugin.json` declares `execution: "trusted-worker"` with a minimal capability set:
 
-Approve the plugin only if you trust where the package came from. `orca plugin validate` checks
-the package offline and never runs it; approval is a separate decision.
+- `workspace:read` — read focused workspace context (`workspace.readContext`) and workspace list (`workspace.list`) to auto-anchor the current workspace on the DAG.
+- `workspace:write` — call `workspace.open` and `terminal.focus` exclusively when you click **Focus** or trigger **Orchestra: Focus Next Decision or Failure**.
+- `agent:read` — subscribe to `agent.status.changed` events to trigger status refreshes.
+- `notifications:show` — optional deduplicated desktop alerts for newly appearing pending decision gates or failed tasks (never replays historical items on startup, reload, or host switch).
+- `storage:own` — store per-host hidden run IDs, panel layout preferences (splitter widths, rail visibility, DAG orientation), and seen notification keys.
+- `settings:own` — read user preferences (`notifyOnAttention`, `pollIntervalSec`, `defaultOrientation`).
 
-## Local host
+Orchestra does **not** request `terminal:send`, `agent:launch`, `workspace:create`, `secrets:own`, or `history:read`.
 
-For **This computer**, the worker locates the Orca runtime metadata for the current profile (a
-local socket or named pipe and its token), pins it by `userDataPath` and `runtimeId`, and makes
-only the orchestration reads and the confirmed orchestration writes listed in the README. A
-refused local connection is retried once against that same runtime only.
+## Local Host Runtime Access
 
-## Saved servers
+For **This computer**, the worker (`src/worker.ts` + `worker/runtime-endpoint.mjs` + `worker/runtime-request.mjs`):
 
-For a **saved server**, the worker:
+1. Reads `<orca-user-data>/orca-runtime.json` read-only and matches strictly against the parent process PID (`process.ppid`) and `runtimeId`.
+2. Connects over the local Unix socket or Windows named pipe using the profile's auth token.
+3. Permits only the explicit read/write orchestration RPC allowlist enforced by `worker/orchestra-gateway.mjs`.
+4. Retries a locally refused connection at most once and only if the request was never transmitted (`sent === false`) and the owning `runtimeId` is unchanged.
 
-- reads Orca's server registry (`<userData>/orca-environments.json`) to list names and ids. It
-  never writes the registry and never scans the network.
-- resolves the selected id to the saved device token and pinned host key, and connects over
-  Orca's existing end-to-end-encrypted WebSocket client (`worker/orchestra-remote.cjs`, generated
-  from this repository's `src/shared/remote-runtime`).
-- accepts only `{kind: "local"}` or `{kind: "environment", id}` from the panel. A URL, path,
-  empty or oversized id, or any other kind is refused by the gateway and again by the worker, so
-  the panel can never name an endpoint.
-- sends the panel only a server id and name — never an endpoint, device token, pairing token or
-  host key.
+## Saved Remote Servers (E2EE)
 
-Tunnel-backed (SSH/WSL/managed) servers work only while Orca keeps the tunnel open. The worker
-cannot start a tunnel; it reports that the server is unreachable and suggests opening it in Orca.
+For a **saved server**, the worker (`worker/remote-targets.mjs` + `worker/orchestra-remote.cjs`):
 
-## Writes
+1. Reads `<orca-user-data>/orca-environments.json` read-only to enumerate server IDs and display names. It never writes this file and never scans the network.
+2. Resolves a selected environment ID to its saved device token and pinned host public key inside the worker, connecting through the preserved end-to-end-encrypted WebSocket client (`worker/orchestra-remote.cjs`).
+3. Accepts only `{ kind: "local" }` or `{ kind: "environment", id }` from the panel. URLs, file paths, empty IDs, and arbitrary endpoints are rejected by `admitOrchestraCall`.
+4. Sends only `{ kind, id, name, lastUsedAt, requiresTunnel }` to the panel — never endpoints, device tokens, pairing tokens, or host public keys.
 
-Every mutation is previewed with the exact target and parameters, then confirmed. Before sending,
-the panel runs a `status.get` orchestration-capability preflight for that panel **and** that host.
-A missing, stale, reused or different-runtime preflight is refused before anything is sent; a local
-preflight cannot authorize a remote write and vice versa.
+## Previewed Writes, Preflight & Receipts
 
-Each confirmed write carries a durable request id. If the reply is lost, the panel says completion
-may be unknown, shows the request id, and offers read-only receipt lookup. It never retries a
-write automatically. Remote writes are one-shot; a response from a different runtime is not
-accepted as confirmation.
+- Every write (`runCreate`, `taskCreate`, `dispatch`, `send`, `gateResolve`) is previewed in the right sheet with exact target host, run ID, operation, parameters, and durable `requestId` before confirmation.
+- Immediately before sending a confirmed write, the panel performs a `status.get` orchestration-capability preflight for that specific panel **and** host.
+- Preflight tokens are single-use and strictly scoped by `(panelId, hostKey, runtimeId)`. A local preflight never authorizes a remote write, and a runtime restart invalidates the preflight before anything is sent.
+- Confirmed writes are **never retried automatically**. If a transport error or server restart makes completion uncertain, Orchestra keeps the durable `requestId` visible for read-only receipt inspection via `orchestration.requestShow`.
 
-Terminal handles and run ids belong to the selected server. The only terminal write is the
-confirmed dispatch, which injects the task prompt into the target agent terminal; the runtime
-refuses a plain terminal unless a supported agent is detected there.
+## Panel Isolation & IPC Budget
 
-## Panel isolation
+- `src/panels/orchestra.html` is a single self-contained HTML document using inline CSS/JS and Orca's native `--orca-*` theme variables. It loads no remote scripts, stylesheets, or fonts and makes zero external network requests.
+- All runtime string values are HTML-escaped before rendering.
+- `worker/orchestra-gateway.mjs` deterministically bounds every IPC response strictly under `240 KiB` (well within Orca's `512 KiB` IPC limit).
 
-`panel.html` is one self-contained document: inline CSS, JavaScript and the Geist font, no CDN
-assets and no external requests. It follows Orca's locale and theme tokens. It has no telemetry.
-Only the worker opens network connections, and only to servers you already saved and selected.
+## Package Provenance
 
-## What the plugin does not do
+`worker/orchestra-remote.cjs` is the preserved E2EE remote-runtime client built from Orca's `src/shared/remote-runtime` (bundling `ws`, `tweetnacl`, `zod`, and Node built-ins). See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). All other worker and UI code is plain, readable TypeScript, ESM JavaScript, and HTML with zero external runtime dependencies.
 
-- No worker lifecycle operations (`workerStart`, `workerShow`), gate creation, resets, arbitrary
-  runtime RPC, or arbitrary terminal input.
-- No discovery of new servers or endpoints.
-- No background work when the panel is closed.
-- No mobile or browser-client panel; those keep the existing Orchestra WebUI.
+## Reporting Security Issues
 
-## Package provenance
-
-`worker/orchestra-remote.cjs` is generated at build time from Orca's own remote-runtime client —
-not hand-copied E2EE code — and bundles only `ws`, `tweetnacl`, `zod` and Node built-ins. See
-`THIRD_PARTY_NOTICES.md`. The package contains no credentials, tokens, user paths, live run
-identifiers or demo data. Review the readable worker sources in `worker/` before approving.
-
-## Reporting
-
-Open a private security advisory on the repository rather than a public issue, and include the
-plugin version and the command or file involved.
+Please open a private security advisory on `https://github.com/JonesZeng/orca-orchestra` rather than a public issue, and include the plugin version and reproduction steps.

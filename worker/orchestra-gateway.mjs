@@ -31,13 +31,13 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{8,128}$/
 // Saved environment ids are UUIDs; refuse URLs, paths and selector syntax outright.
 const TARGET_ID = /^[A-Za-z0-9_-]{1,128}$/
 
-/** Plugin answers are capped at 1 MiB by the panel bridge; keep headroom for its own framing. */
-export const ANSWER_LIMIT_BYTES = 1024 * 1024
-export const ANSWER_BUDGET_BYTES = ANSWER_LIMIT_BYTES - 16 * 1024
+/** Keep every IPC answer strictly under 240 KiB so multi-run snapshots stay well below Orca's 512 KiB IPC cap. */
+export const ANSWER_LIMIT_BYTES = 512 * 1024
+export const ANSWER_BUDGET_BYTES = 240 * 1024
 export const ROW_LIMIT = 500
 const ROW_TEXT_LIMIT = 4000
-const ROW_TEXT_LIMITS = [ROW_TEXT_LIMIT, 1000, 200]
-const OUTPUT_TEXT_LIMITS = [16_000, 4000, 1000]
+const ROW_TEXT_LIMITS = [ROW_TEXT_LIMIT, 1000, 200, 80]
+const OUTPUT_TEXT_LIMITS = [16_000, 4000, 1000, 200]
 
 export class GatewayError extends Error {
   constructor(code, message) {
@@ -58,7 +58,7 @@ function isWrite(method, params) {
   return WRITE_METHODS.has(method)
 }
 
-/** The panel may pick this Mac or one saved environment id; it never supplies an endpoint. */
+/** The panel may pick this computer or one saved environment id; it never supplies an endpoint. */
 function parseTarget(value) {
   if (value === undefined) {
     return { kind: 'local' }
@@ -144,7 +144,7 @@ export function admitOrchestraCall(input) {
   }
 }
 
-function byteSize(value) {
+export function byteSize(value) {
   return Buffer.byteLength(JSON.stringify(value) ?? 'null')
 }
 
@@ -173,26 +173,53 @@ function clipRows(rows, fields, limit) {
   })
 }
 
-/** Keeps the Run's rows within the display limit and the answer under the bridge cap. */
-function boundRows(result, key, fields, method) {
+function trimRowsToBudget(bounded, key) {
+  if (answerSize(bounded) < ANSWER_BUDGET_BYTES) {
+    return bounded
+  }
+  const rows = bounded[key]
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return bounded
+  }
+  let lo = 0
+  let hi = rows.length
+  let best = { ...bounded, [key]: [], truncated: true }
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const candidate = { ...bounded, [key]: rows.slice(0, mid), truncated: true }
+    if (answerSize(candidate) < ANSWER_BUDGET_BYTES) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best
+}
+
+/** Keeps the Run's rows within the display limit and the answer strictly under the 240 KiB budget. */
+function boundRows(result, key, fields, method, { keepCount = true } = {}) {
   if (!isRecord(result) || !Array.isArray(result[key])) {
     throw new GatewayError('action_failed', `Orca answered ${method} without ${key}.`)
   }
   const rows = result[key]
-  // Keep the true total so the UI can say how many rows it is not showing.
   const reported = Number.isInteger(result.count) && result.count >= 0 ? result.count : 0
   const count = Math.max(reported, rows.length)
-  let bounded = { ...result, [key]: rows.slice(0, ROW_LIMIT), count }
-  if (answerSize(bounded) <= ANSWER_BUDGET_BYTES) {
+  let bounded = {
+    ...result,
+    [key]: rows.slice(0, ROW_LIMIT),
+    ...(keepCount ? { count } : {})
+  }
+  if (answerSize(bounded) < ANSWER_BUDGET_BYTES) {
     return bounded
   }
   for (const limit of ROW_TEXT_LIMITS) {
     bounded = { ...bounded, [key]: clipRows(bounded[key], fields, limit) }
-    if (answerSize(bounded) <= ANSWER_BUDGET_BYTES) {
-      break
+    if (answerSize(bounded) < ANSWER_BUDGET_BYTES) {
+      return bounded
     }
   }
-  return bounded
+  return trimRowsToBudget(bounded, key)
 }
 
 function clipWorkerOutput(result, limit) {
@@ -235,15 +262,42 @@ function boundWorkerOutput(result) {
   }
   let bounded = result
   for (const limit of OUTPUT_TEXT_LIMITS) {
-    if (answerSize(bounded) <= ANSWER_BUDGET_BYTES) {
-      break
+    if (answerSize(bounded) < ANSWER_BUDGET_BYTES) {
+      return bounded
     }
     bounded = clipWorkerOutput(bounded, limit)
+  }
+  // If line/message count itself is huge, keep newest entries that fit strictly under 240 KiB.
+  if (answerSize(bounded) >= ANSWER_BUDGET_BYTES) {
+    if (isRecord(bounded.terminal) && Array.isArray(bounded.terminal.tail)) {
+      const tail = bounded.terminal.tail
+      let keep = tail.length
+      while (keep > 0 && answerSize(bounded) >= ANSWER_BUDGET_BYTES) {
+        keep = Math.floor(keep / 2)
+        bounded = {
+          ...bounded,
+          contentComplete: false,
+          terminal: { ...bounded.terminal, truncated: true, tail: tail.slice(-keep) }
+        }
+      }
+    }
+    if (isRecord(bounded.transcript) && Array.isArray(bounded.transcript.messages)) {
+      const msgs = bounded.transcript.messages
+      let keep = msgs.length
+      while (keep > 0 && answerSize(bounded) >= ANSWER_BUDGET_BYTES) {
+        keep = Math.floor(keep / 2)
+        bounded = {
+          ...bounded,
+          contentComplete: false,
+          transcript: { ...bounded.transcript, limited: true, messages: msgs.slice(-keep) }
+        }
+      }
+    }
   }
   return bounded
 }
 
-/** What the panel receives: runtime results shaped to fit, status reduced to its capabilities. */
+/** What the panel receives: runtime results shaped to fit strictly under 240 KiB, status reduced to capabilities. */
 export function shapeOrchestraResult(method, result) {
   let shaped = result
   if (method === STATUS_METHOD) {
@@ -258,14 +312,18 @@ export function shapeOrchestraResult(method, result) {
         ? result.capabilities.filter((entry) => typeof entry === 'string')
         : []
     }
+  } else if (method === 'orchestration.runList') {
+    shaped = boundRows(result, 'runs', ['objective'], method, { keepCount: false })
   } else if (method === 'orchestration.taskList') {
     shaped = boundRows(result, 'tasks', ['spec', 'result'], method)
   } else if (method === 'orchestration.gateList') {
     shaped = boundRows(result, 'gates', ['question', 'resolution'], method)
+  } else if (method === 'orchestration.workerList') {
+    shaped = boundRows(result, 'workers', [], method, { keepCount: false })
   } else if (method === 'orchestration.workerRead') {
     shaped = boundWorkerOutput(result)
   }
-  if (answerSize(shaped) > ANSWER_BUDGET_BYTES) {
+  if (answerSize(shaped) >= ANSWER_BUDGET_BYTES) {
     throw new GatewayError('too_large', `${method} answered with more than a panel can receive.`)
   }
   return shaped

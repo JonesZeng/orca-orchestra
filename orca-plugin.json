@@ -4,61 +4,132 @@
   "execution": "trusted-worker",
   "id": "orchestra",
   "name": "Orchestra",
-  "version": "0.2.2",
-  "description": "See and steer Orca orchestration runs on this computer or a saved server: a live task DAG, workers and decisions, with every write previewed before it is sent.",
+  "version": "0.3.0",
+  "description": "Unofficial community plugin: see and steer Orca orchestration runs on this computer or saved servers with a pan/zoom DAG, resizable panes, run hiding, workspace focus, and previewed writes.",
   "license": "MIT",
   "author": {
-    "name": "JonesZeng",
-    "url": "https://github.com/JonesZeng"
+    "name": "Orchestra Contributors",
+    "url": "https://github.com/JonesZeng/orca-orchestra"
   },
   "repository": "https://github.com/JonesZeng/orca-orchestra",
   "homepage": "https://github.com/JonesZeng/orca-orchestra",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Orchestra: a framed view of the live task DAG on a calm neutral background"
+    "alt": "Orchestra v0.3.0: live pan-and-zoom task DAG with resizable run rail and unified action and write-preview sheet"
   },
   "screenshots": [
     {
-      "path": "assets/screenshots/01-live-dag-light.png",
-      "alt": "The Orchestra panel in the Orca light theme, showing a run's live task DAG, six tasks and one pending decision",
-      "caption": "Live DAG, dependencies and task state, refreshed every three seconds",
+      "path": "assets/screenshots/01-dag-light.png",
+      "alt": "Orchestra in Orca light theme showing a 6-task vertical DAG, current workspace anchor bar, minimap, and unified decision gate write preview",
+      "caption": "Calm Editorial DAG canvas with pan/zoom, minimap, and inline write preview (light theme)",
       "theme": "light"
     },
     {
-      "path": "assets/screenshots/02-live-dag-dark.png",
-      "alt": "The same Orchestra run in the Orca dark theme",
-      "caption": "The same run in the dark theme",
+      "path": "assets/screenshots/02-dag-dark.png",
+      "alt": "Orchestra in Orca dark theme showing a 10-node multi-stage DAG with failed worker recovery, pending decision gate, and live workers",
+      "caption": "Multi-stage 10-node DAG with failure recovery and decision gating (dark theme)",
       "theme": "dark"
     },
     {
-      "path": "assets/screenshots/03-remote-server.png",
-      "alt": "The Orchestra panel with the Host selector set to a saved remote server",
-      "caption": "Switch the Host selector to any saved Orca server"
+      "path": "assets/screenshots/03-fullbleed-and-preview.png",
+      "alt": "Orchestra in horizontal full-bleed DAG layout with left run rail hidden and live dry-run write preview open",
+      "caption": "Hideable sidebars, horizontal DAG orientation, and verified dry-run write preview"
     },
     {
-      "path": "assets/screenshots/04-preview.png",
-      "alt": "A confirm dialog previewing a new task, with its exact target and parameters",
-      "caption": "Every write is previewed with its exact target before it is sent"
-    },
-    {
-      "path": "assets/screenshots/05-tasks-board.png",
-      "alt": "The task board, with columns for waiting on dependencies, ready, in progress and finished tasks, plus dependency links and the dispatch terminal",
-      "caption": "Tasks, dependencies and dispatches in one board"
+      "path": "assets/screenshots/04-narrow-sidebar.png",
+      "alt": "Orchestra in narrow Orca sidebar layout showing vertical Flow triage cards alongside interactive Graph pan-and-zoom mode",
+      "caption": "Responsive narrow Orca sidebar with Flow triage cards and interactive Graph mode"
     }
   ],
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.291"
   },
   "pluginApi": 1,
-  "main": "worker/main.mjs",
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
   "contributes": {
     "panels": [
       {
         "id": "orchestra",
         "title": "Orchestra",
         "icon": "layers",
-        "entry": "panel.html"
+        "ui": "html",
+        "whenHidden": "keep",
+        "entry": "src/panels/orchestra.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "Orch …",
+        "icon": "layers",
+        "tooltip": "Orchestra: orchestration runs, pending decisions, and failed tasks",
+        "command": "orchestra.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orchestra.refresh",
+        "title": "Orchestra: Refresh Now",
+        "when": "global"
+      },
+      {
+        "id": "orchestra.locateWorkspace",
+        "title": "Orchestra: Locate Current Workspace Task",
+        "when": "global"
+      },
+      {
+        "id": "orchestra.nextAttention",
+        "title": "Orchestra: Focus Next Decision or Failure",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "orchestra.nextAttention",
+        "key": "Mod+Alt+Shift+O",
+        "when": "global"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
+    "settings": [
+      {
+        "key": "notifyOnAttention",
+        "title": "Notify on new decisions or failures",
+        "description": "Show a deduplicated desktop notification when a new pending decision gate or failed task appears.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "Background cadence for status bar updates and live orchestration polling.",
+        "type": "integer",
+        "default": 3,
+        "minimum": 2,
+        "maximum": 60
+      },
+      {
+        "key": "defaultOrientation",
+        "title": "Default DAG orientation",
+        "description": "Initial layout direction for the task dependency graph when no saved preference exists.",
+        "type": "string",
+        "enum": ["vertical", "horizontal"],
+        "enumLabels": ["Vertical (top to bottom)", "Horizontal (left to right)"],
+        "default": "vertical"
       }
     ]
   }
